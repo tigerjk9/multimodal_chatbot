@@ -1,4 +1,4 @@
-streamlit
+streamlit>=1.49  # 이미지 미리보기(width="stretch")에 1.49 이상이 필요해요
 pillow
 openai
 python-dotenv

@@ -9,6 +9,7 @@ from io import BytesIO
 import os
 import re
 import sys
+import time
 
 # Streamlit 페이지 설정
 st.set_page_config(page_title="멀티모달 교육 피드백 챗봇", layout="wide")
@@ -43,16 +44,6 @@ css = """
     color: #34495E;
     margin-bottom: 15px;
 }
-.feedback-box {
-    background-color: #F9F9F9; /* Slight change for better visibility */
-    border-left: 5px solid #3498DB;
-    padding: 15px;
-    border-radius: 5px;
-    margin-top: 20px;
-    overflow-wrap: break-word;
-    word-wrap: break-word;
-    white-space: pre-wrap; /* Ensure newlines in feedback are rendered */
-}
 .prompt-example {
     background-color: #E8F5E9;
     border: 1px solid #81C784;
@@ -66,12 +57,13 @@ css = """
 # CSS 적용
 st.markdown(f'<style>{css}</style>', unsafe_allow_html=True)
 
-# 서버 설정 읽기: .env → 환경 변수 → st.secrets 순서
-load_dotenv()  # .env 파일이 있으면 환경 변수로 올려요(이미 있는 환경 변수는 덮어쓰지 않아요)
+# 서버 설정 우선순위: .streamlit/secrets.toml → 실제 환경 변수 → .env 파일
+# (Streamlit이 secrets.toml 값을 환경 변수에 덮어써 넣고, load_dotenv는 이미 있는 환경 변수를 덮어쓰지 않아요)
+load_dotenv()
 
 
 def get_setting(name):
-    """환경 변수(.env 포함)를 먼저 보고, 없으면 st.secrets에서 찾아요."""
+    """환경 변수(secrets.toml·.env 값 포함)에서 찾고, 없으면 st.secrets를 한 번 더 봐요."""
     value = os.getenv(name)
     if not value:
         try:
@@ -86,6 +78,8 @@ def get_setting(name):
 MODEL = get_setting("OPENAI_MODEL") or "gpt-4o"
 MAX_TEXT_CHARS = 4000  # 글은 앞 4,000자만 평가해요(토큰 과금 방지)
 MAX_IMAGE_SIDE = 1024  # 이미지는 긴 변 1024px로 줄여서 보내요
+BUSY_LIMIT = 135  # 요청 잠금은 최대 135초(60초×2번 시도+여유) 뒤에 저절로 풀려요
+DEFAULT_CUSTOM_PROMPT = "안녕! 다음 {content}를 '{criteria}' 기준으로 평가해줘. 좋은 점, 개선할 점, 그리고 앞으로 어떻게 하면 좋을지 간단히 조언해주면 좋겠어. 고마워! 😊"
 
 
 # API 키 설정 함수
@@ -167,17 +161,17 @@ def build_messages(input_content, input_type, criteria, custom_prompt_text, use_
 def friendly_error(e):
     """OpenAI 오류를 한국어 안내로 바꿔요. (APITimeoutError는 APIConnectionError의 하위 클래스라 먼저 확인해요)"""
     if isinstance(e, openai.AuthenticationError):
-        return "API 키가 올바르지 않아요. 사이드바의 API 키를 다시 확인해 주세요. 🔑"
+        return "API 키가 올바르지 않아요. 직접 입력한 키라면 다시 확인해 주시고, 아니면 선생님(관리자)에게 알려 주세요. 🔑"
     if isinstance(e, openai.PermissionDeniedError):
-        return f"이 API 키로는 '{MODEL}' 모델을 쓸 수 없어요. 키의 권한이나 OPENAI_MODEL 설정을 확인해 주세요."
+        return "이 API 키로는 지금 설정된 AI 모델을 쓸 수 없어요. 선생님(관리자)에게 알려 주세요."
     if isinstance(e, openai.RateLimitError):
-        return "사용량 한도를 넘었거나 요청이 너무 많아요. 잠시 후 다시 시도하거나 OpenAI 결제·사용량 설정을 확인해 주세요."
+        return "사용량 한도를 넘었거나 요청이 너무 많아요. 잠시 후 다시 시도해 주시고, 계속되면 선생님(관리자)에게 알려 주세요."
     if isinstance(e, openai.APITimeoutError):
         return "AI 응답이 너무 오래 걸려서 멈췄어요. 잠시 후 다시 시도해 주세요. ⏳"
     if isinstance(e, openai.APIConnectionError):
         return "AI 서버에 연결하지 못했어요. 인터넷 연결을 확인하고 잠시 후 다시 시도해 주세요."
     if isinstance(e, openai.NotFoundError):
-        return "모델을 찾을 수 없어요. OPENAI_MODEL 설정을 확인해 주세요."
+        return "지금 설정된 AI 모델을 쓸 수 없어요. 선생님(관리자)에게 알려 주세요."
     if isinstance(e, openai.BadRequestError):
         return "이미지나 글이 너무 크거나 요청이 올바르지 않아요. 글을 줄이거나 다른 이미지로 다시 시도해 주세요."
     return "피드백을 만드는 중에 문제가 생겼어요. 잠시 후 다시 시도해 주세요."
@@ -194,7 +188,8 @@ def request_feedback(api_key, messages):
             max_completion_tokens=1200  # max_tokens는 지원 종료 예정이라 바꿨어요
         )
     except Exception as e:
-        print(f"[chatbot_app] OpenAI 오류: {type(e).__name__}: {e}", file=sys.stderr)  # 원문은 서버 로그에만
+        hint = f" (관리자 확인: 모델 '{MODEL}'. OPENAI_MODEL 설정과 키 권한을 확인하세요)" if isinstance(e, (openai.NotFoundError, openai.PermissionDeniedError)) else ""
+        print(f"[chatbot_app] OpenAI 오류: {type(e).__name__}: {e}{hint}", file=sys.stderr)  # 원문은 서버 로그에만
         return None, friendly_error(e)
     content = response.choices[0].message.content if response.choices else None
     if not content or not content.strip():
@@ -203,7 +198,7 @@ def request_feedback(api_key, messages):
 
 
 def prepare_image(data):
-    """이미지를 똑바로 세우고(EXIF), 투명 부분은 흰 배경으로, RGB로 바꾼 뒤 1024px로 줄여 JPEG로 만들어요."""
+    """이미지를 똑바로 세우고(EXIF), 투명 부분은 흰 배경으로, RGB로 바꾼 뒤 1024px로 줄여 PNG·JPEG 중 작은 쪽으로 만들어요."""
     with Image.open(BytesIO(data)) as opened:
         opened.seek(0)  # GIF는 첫 장면만 써요
         image = ImageOps.exif_transpose(opened)  # 휴대폰 사진 회전 정보 반영(복사본)
@@ -222,11 +217,14 @@ def prepare_image(data):
         image.paste(rgba, mask=rgba.getchannel("A"))  # 투명 부분은 흰 배경으로
     image = image.convert("RGB")  # CMYK 등 어떤 모드든 RGB로
     image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
-    buffered = BytesIO()
-    image.save(buffered, format="JPEG", quality=85)
-    jpeg = buffered.getvalue()
-    return {"jpeg": jpeg, "url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("utf-8"),
-            "digest": hashlib.sha256(jpeg).hexdigest(), "error": None}
+    encoded = []
+    for fmt, mime, options in (("PNG", "image/png", {}), ("JPEG", "image/jpeg", {"quality": 85})):
+        buffered = BytesIO()
+        image.save(buffered, format=fmt, **options)
+        encoded.append((len(buffered.getvalue()), mime, buffered.getvalue()))
+    _, mime, data = min(encoded)  # 단순한 그림은 PNG, 사진은 JPEG가 보통 더 작아요
+    return {"bytes": data, "url": f"data:{mime};base64," + base64.b64encode(data).decode("utf-8"),
+            "digest": hashlib.sha256(data).hexdigest(), "error": None}
 
 
 def get_prepared_image(uploaded):
@@ -255,11 +253,75 @@ def input_hash(*parts):
     return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
 
 
+def snapshot_inputs():
+    """지금 입력(유형·글/이미지·평가 기준·프롬프트)과 그 지문을 session_state에서 모아요."""
+    ss = st.session_state
+    input_type = ss.get("input_type_radio", "텍스트")
+    criteria = ss.get("criteria_input", "")
+    use_custom = ss.get("use_custom_prompt_checkbox", False)
+    template = ss.get("custom_prompt_template_area", DEFAULT_CUSTOM_PROMPT) if use_custom else ""
+    if input_type == "텍스트":
+        text = ss.get("text_input_area", "")
+        content, key_part = (text if text.strip() else ""), text[:MAX_TEXT_CHARS]
+    else:
+        uploaded, prepared = ss.get("image_uploader"), ss.get("prepared_image")
+        ok = uploaded is not None and prepared and prepared["file_id"] == uploaded.file_id and not prepared["error"]
+        content, key_part = (prepared["url"], prepared["digest"]) if ok else ("", "")
+    return {"type": input_type, "content": content, "criteria": criteria, "use_custom": use_custom,
+            "template": template, "hash": input_hash(input_type, key_part, criteria, template)}
+
+
+def busy_active():
+    """요청 중인지 알려 줘요. 잠금이 오래되면(BUSY_LIMIT) 저절로 풀려요."""
+    busy = st.session_state.get("fb_busy")
+    return bool(busy) and not busy["done"] and time.time() < busy["until"]
+
+
+def apply_finished_request():
+    """끝난 요청의 결과를 화면용 상태로 옮겨요. 정상 피드백만 저장하고, 오류는 한 번 보여 줄 안내로 남겨요."""
+    ss = st.session_state
+    busy = ss.get("fb_busy")
+    if not busy or not busy["done"]:
+        return
+    ss.fb_busy = None
+    feedback_result, error_message, request_hash = busy["result"] or (None, "피드백을 만드는 중에 문제가 생겼어요. 잠시 후 다시 시도해 주세요.", None)
+    if feedback_result:
+        ss.feedback = feedback_result
+        ss.feedback_hash = request_hash
+    else:
+        ss.fb_flash = ("error", error_message)
+
+
 def on_feedback_click():
-    """버튼 콜백: 이미 요청 중이면 무시해요(중복 과금 방지)."""
-    if not st.session_state.get("fb_busy"):
-        st.session_state.fb_busy = True
-        st.session_state.fb_pending = True
+    """버튼 콜백: 누른 순간의 입력을 확인·보관하고 요청 하나만 예약해요(이미 요청 중이면 무시, 중복 과금 방지)."""
+    ss = st.session_state
+    apply_finished_request()
+    if busy_active():
+        return
+    req = snapshot_inputs()
+    req["api_key"] = (ss.get("api_key_input_widget") or "").strip() or get_setting("OPENAI_API_KEY")
+    if not req["content"]:
+        ss.fb_flash = ("warning", "피드백을 생성하려면 텍스트를 입력해주세요." if req["type"] == "텍스트" else "피드백을 생성하려면 이미지를 올려 주세요.")
+    elif not req["criteria"].strip():
+        ss.fb_flash = ("warning", "피드백을 생성하려면 평가 기준을 입력해주세요.")
+    elif not req["api_key"]:
+        ss.fb_flash = ("error", "OpenAI API 키를 먼저 설정해주세요.")
+    else:
+        req["slot"] = {"until": time.time() + BUSY_LIMIT, "done": False, "result": None}
+        ss.fb_busy = req["slot"]
+        ss.fb_queue = [req]
+
+
+def run_request(req):
+    """예약된 요청을 보내요. 결과는 req["slot"](일반 dict)에만 적어요.
+    입력을 바꿔 이 실행이 중단돼도 st.session_state 접근은 막히지만 dict에는 적을 수 있어서, 다음 실행이 결과를 가져가요."""
+    slot = req["slot"]
+    try:
+        messages = build_messages(req["content"], req["type"], req["criteria"], req["template"], req["use_custom"])
+        feedback_result, error_message = request_feedback(req["api_key"], messages)
+        slot["result"] = (feedback_result, error_message, req["hash"])
+    finally:
+        slot["done"] = True
 
 
 # 메인 함수
@@ -276,7 +338,7 @@ def main():
     # Sidebar for settings
     with st.sidebar:
         st.markdown("<h2 class='sidebar-title'>⚙️ 설정</h2>", unsafe_allow_html=True)
-        api_key = set_openai_api_key() # API Key input (서버 키는 화면에 내보내지 않아요)
+        set_openai_api_key() # API Key input (서버 키는 화면에 내보내지 않아요)
 
         st.markdown("<h2 class='sidebar-title'>📈 평가 기준</h2>", unsafe_allow_html=True)
         criteria = st.text_area(
@@ -288,7 +350,7 @@ def main():
         # Option to use a custom prompt
         use_custom_prompt = st.checkbox("🎭 사용자 정의 프롬프트 사용", key="use_custom_prompt_checkbox")
         custom_prompt_template = "" # Initialize
-        default_custom_prompt = "안녕! 다음 {content}를 '{criteria}' 기준으로 평가해줘. 좋은 점, 개선할 점, 그리고 앞으로 어떻게 하면 좋을지 간단히 조언해주면 좋겠어. 고마워! 😊"
+        default_custom_prompt = DEFAULT_CUSTOM_PROMPT
         
         if use_custom_prompt:
             st.write("아래 프롬프트 템플릿을 수정하여 AI의 응답 스타일을 조절할 수 있습니다. `{content}`와 `{criteria}`는 자동으로 채워집니다.")
@@ -300,10 +362,11 @@ def main():
                 key="custom_prompt_template_area"
             )
 
+    apply_finished_request()  # 끝난 요청이 있으면 결과부터 반영해요
+
     # Main layout with two columns
     col1, col2 = st.columns([1, 1]) 
-    busy = st.session_state.get("fb_busy", False)  # 요청 중에는 버튼을 잠가요
-    template_part = custom_prompt_template if use_custom_prompt else ""
+    busy = busy_active()  # 요청 중에는 버튼을 잠가요
 
     with col1: # Input section
         st.markdown("<h2 class='section-title'>📥 입력</h2>", unsafe_allow_html=True)
@@ -313,16 +376,10 @@ def main():
             key="input_type_radio"
         )
 
-        input_content_value = "" # 텍스트 또는 이미지 data URL
-        current_hash = None  # 지금 입력의 지문
-
         if input_type == "텍스트":
             text_input = st.text_area("여기에 텍스트를 입력하세요:", height=200, key="text_input_area")
             if len(text_input) > MAX_TEXT_CHARS:
                 st.info(f"글이 {MAX_TEXT_CHARS:,}자를 넘어서 앞 {MAX_TEXT_CHARS:,}자만 평가해요. (지금 {len(text_input):,}자)")
-            if text_input.strip():
-                input_content_value = text_input
-            current_hash = input_hash("텍스트", text_input[:MAX_TEXT_CHARS], criteria, template_part)
             st.button("피드백 생성", key="text_feedback_button", on_click=on_feedback_click, disabled=busy)
         
         elif input_type == "이미지":
@@ -338,9 +395,7 @@ def main():
                     st.error(prepared["error"])
                 else:
                     # 줄인 이미지로 미리 보여 줘요(아주 큰 원본도 화면에 띄울 수 있게)
-                    st.image(prepared["jpeg"], caption="업로드된 이미지", width="stretch")
-                    input_content_value = prepared["url"]
-                    current_hash = input_hash("이미지", prepared["digest"], criteria, template_part)
+                    st.image(prepared["bytes"], caption="업로드된 이미지", width="stretch")
                     st.button("피드백 생성", key="image_feedback_button", on_click=on_feedback_click, disabled=busy)
 
         # 지난 요청의 안내(경고·오류)는 한 번만 보여 줘요
@@ -348,37 +403,27 @@ def main():
         if flash:
             getattr(st, flash[0])(flash[1])
 
-        # 버튼이 눌렸으면 확인 후 한 번만 요청해요
-        if st.session_state.get("fb_pending"):
-            try:
-                if not input_content_value:
-                    flash = ("warning", "피드백을 생성하려면 텍스트를 입력해주세요." if input_type == "텍스트" else "피드백을 생성하려면 이미지를 올려 주세요.")
-                elif not criteria.strip():
-                    flash = ("warning", "피드백을 생성하려면 평가 기준을 입력해주세요.")
-                elif not api_key: # Check API key again before proceeding
-                    flash = ("error", "OpenAI API 키를 먼저 설정해주세요.")
+        # 요청 중이면: 예약된 요청은 한 실행만 꺼내 보내고(list.pop은 한 번만 성공), 나머지 실행은 끝나길 기다려요
+        if busy:
+            with st.spinner("AI가 피드백을 생성 중입니다... 잠시만 기다려주세요 ✨"):
+                queue = st.session_state.get("fb_queue") or []
+                try:
+                    req = queue.pop()
+                except IndexError:
+                    req = None
+                if req:
+                    run_request(req)  # 꺼낸 뒤 바로 보내요(사이에 st 호출이 없어 요청이 사라지지 않아요)
                 else:
-                    with st.spinner("AI가 피드백을 생성 중입니다... 잠시만 기다려주세요 ✨"):
-                        messages = build_messages(input_content_value, input_type, criteria, custom_prompt_template, use_custom_prompt)
-                        feedback_result, error_message = request_feedback(api_key, messages)
-                        if feedback_result:
-                            # 정상 피드백만 저장해요(오류 문구로 이전 피드백을 덮지 않아요)
-                            st.session_state.feedback = feedback_result
-                            st.session_state.feedback_hash = current_hash
-                        else:
-                            flash = ("error", error_message)
-                if flash:
-                    st.session_state.fb_flash = flash
-            finally:
-                st.session_state.fb_busy = False
-                st.session_state.fb_pending = False
+                    # 요청 중에 입력을 바꾸면 새 실행이 시작돼요. 다시 요청하지 않고 기존 요청이 끝나길 기다려요
+                    while busy_active():
+                        time.sleep(0.3)
             st.rerun()  # 버튼 잠금을 풀고 결과를 다시 그려요
 
 
     with col2: # Feedback display section
         st.markdown("<h2 class='section-title'>💬 AI 피드백</h2>", unsafe_allow_html=True)
         feedback_display = st.session_state.get('feedback')
-        if feedback_display and st.session_state.get("feedback_hash") != current_hash:
+        if feedback_display and st.session_state.get("feedback_hash") != snapshot_inputs()["hash"]:
             st.info("이전 입력에 대한 피드백이에요. 바뀐 입력으로 받으려면 '피드백 생성'을 눌러 주세요.")
         # AI 답은 HTML을 실행하지 않고 마크다운으로만 보여 줘요
         with st.container(border=True, key="feedback_box"):
