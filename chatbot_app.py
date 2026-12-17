@@ -177,6 +177,23 @@ def friendly_error(e):
     return "피드백을 만드는 중에 문제가 생겼어요. 잠시 후 다시 시도해 주세요."
 
 
+def keep_line_breaks(text):
+    """빈 줄 없이 바뀐 줄도 화면에서 줄이 바뀌도록 줄 끝에 마크다운 강제 줄바꿈(공백 두 칸)을 붙여요.
+    코드 블록 안과 빈 줄은 그대로 둬요."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    out = []
+    in_code = False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("```", "~~~")):
+            in_code = not in_code
+            out.append(line)
+        elif in_code or not line.strip() or i == len(lines) - 1:
+            out.append(line)
+        else:
+            out.append(line.rstrip() + "  ")
+    return "\n".join(out)
+
+
 def request_feedback(api_key, messages):
     """OpenAI를 한 번 호출해 (피드백, 오류 안내) 중 하나를 돌려줘요. 화면(st)은 건드리지 않아요."""
     try:
@@ -425,9 +442,9 @@ def main():
         feedback_display = st.session_state.get('feedback')
         if feedback_display and st.session_state.get("feedback_hash") != snapshot_inputs()["hash"]:
             st.info("이전 입력에 대한 피드백이에요. 바뀐 입력으로 받으려면 '피드백 생성'을 눌러 주세요.")
-        # AI 답은 HTML을 실행하지 않고 마크다운으로만 보여 줘요
+        # AI 답은 HTML을 실행하지 않고 마크다운으로만 보여 줘요(한 줄 줄바꿈도 살려요)
         with st.container(border=True, key="feedback_box"):
-            st.markdown(feedback_display or "아직 생성된 피드백이 없습니다. 왼쪽에서 내용을 입력하고 '피드백 생성' 버튼을 눌러주세요.")
+            st.markdown(keep_line_breaks(feedback_display) if feedback_display else "아직 생성된 피드백이 없습니다. 왼쪽에서 내용을 입력하고 '피드백 생성' 버튼을 눌러주세요.")
 
 # 이 아래 부분이 295번째 줄 근처입니다.
 # 오류가 발생한 줄에 보이지 않는 특수 문자가 있는지 확인해보세요.
